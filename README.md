@@ -1,2 +1,2 @@
 # DeployComfyUI
-Provides a robust, two-stage Docker setup for deploying ComfyUI with high-performance custom nodes like SageAttention and Nunchaku.
+This repository provides a robust, two-stage Docker setup for deploying ComfyUI with high-performance custom nodes like SageAttention and Nunchaku. It uses a multi-stage build to compile complex Python/CUDA dependencies in a large builder image and then transfers the optimized environment to a minimal runtime image. This process ensures fast deployment and a small final image size, offering a production-ready environment for GPU cloud platforms.

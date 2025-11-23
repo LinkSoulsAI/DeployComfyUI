@@ -1,0 +1,141 @@
+# ==================================================================
+#  The Ultimate Base Environment Image (p312t28)
+#  Goal: A pristine Conda environment with Python 3.12, PyTorch 2.8,
+#        SageAttention (compiled!), Nunchaku, and all ComfyUI/custom_node
+#        dependencies from the requirements.txt files.
+# ==================================================================
+
+# STAGE 1: The Builder 🛠️
+# We start with the full 'devel' image. It's huge, but it has the
+# complete CUDA 12.9 toolkit (nvcc, headers, libs) required to compile
+# custom CUDA kernels like SageAttention and Nunchaku.
+#
+FROM nvidia/cuda:12.9.0-cudnn-devel-ubuntu22.04 AS builder
+
+# --- System Dependencies ---
+# 0. Install essential build and utility tools
+# We need `build-essential` for the C/C++ toolchain, `git` for cloning,
+# and `wget`/`bzip2` for Conda. Keep it minimal for now.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+    build-essential \
+    git \
+    wget \
+    bzip2 \
+    ca-certificates && \
+    # Clean up the apt cache to keep the builder layer smaller (every bit helps!)
+    rm -rf /var/lib/apt/lists/*
+
+# --- Code & Tool Acquisition ---
+# 1. Clone the necessary repos. We need the code mainly for the requirements.txt
+# and the source files for custom compilation (SageAttention).
+RUN git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git /opt/ComfyUI_builder
+RUN git clone --depth 1 https://github.com/nunchaku-tech/ComfyUI-nunchaku.git /opt/ComfyUI_builder/custom_nodes/ComfyUI-nunchaku
+RUN git clone --depth 1 https://github.com/thu-ml/SageAttention.git /opt/SageAttention
+
+# 2. Install Miniconda. The best way to manage complex Python/CUDA dependencies.
+RUN wget --quiet https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O ~/miniconda.sh && \
+    /bin/bash ~/miniconda.sh -b -p /opt/conda && \
+    rm ~/miniconda.sh && \
+    # Remove unnecessary files like cache and archives.
+    /opt/conda/bin/conda clean -afy
+# Add Conda to the PATH for the rest of this stage.
+ENV PATH="/opt/conda/bin:$PATH"
+
+# --- Conda Environment Setup ---
+# 3. Accept ToS (T&Cs for using the Anaconda channels) and create the dedicated environment.
+# We name it 'cp312t28' for clarity (Conda Python 3.12, Torch 2.8).
+RUN conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main && \
+    conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r && \
+    conda create -n cp312t28 python=3.12 -y && \
+    conda clean -afy
+
+# 4. Set the Shell. CRITICAL STEP!
+# This ensures every subsequent `RUN` command automatically executes *inside* the
+# activated `cp312t28` Conda environment. No more `conda activate` hacks!
+SHELL ["conda", "run", "-n", "cp312t28", "/bin/bash", "-c"]
+
+# --- Core Dependencies Installation ---
+# 5. Install PyTorch 2.8 for CUDA 12.9
+# Using the official PyTorch wheel link for reliability.
+RUN pip install torch==2.8.0+cu129 torchvision==0.23.0+cu129 torchaudio==2.8.0+cu129 --index-url https://download.pytorch.org/whl/cu129
+
+# 6. Install Conda-based build dependencies.
+# `ninja` is a common C++ build tool used by many modern Python packages (including PyTorch extensions).
+# `libstdcxx-ng` ensures C++ ABI compatibility between the `builder` and `runtime` stages. Essential for robust multi-stage builds!
+RUN conda install -c conda-forge ninja libstdcxx-ng -y && \
+    conda clean -afy
+
+# 7. Install Nunchaku.whl
+# This is a pre-compiled wheel specific to P3.12/T2.8/Cuda12.9. Installing a wheel is
+# faster and more reliable than compiling from source, if available.
+# NOTE: The WHL file must be present in the Docker build context!
+COPY ./nunchaku-1.0.2+torch2.8-cp312-cp312-linux_x86_64.whl /tmp/
+RUN pip install /tmp/nunchaku-1.0.2+torch2.8-cp312-cp312-linux_x86_64.whl && rm /tmp/nunchaku-1.0.2+torch2.8-cp312-cp312-linux_x86_64.whl
+
+# 8. Install All Other Python Dependencies
+# Grabbing requirements from the cloned repos.
+RUN pip install -r /opt/ComfyUI_builder/custom_nodes/ComfyUI-nunchaku/requirements.txt
+RUN pip install -r /opt/ComfyUI_builder/requirements.txt
+# Additional dependencies for custom nodes (e.g., comfyui-dream-project)
+RUN pip install pilgram evalidate
+
+# 9. Compile SageAttention (The Grand Finale of the Builder Stage!)
+# This package requires the full CUDA toolkit and C++ compilers, which is why we're in the 'builder'.
+WORKDIR /opt/SageAttention
+# Setting compilation flags:
+# EXT_PARALLEL=4: Use 4 parallel jobs for the C++ compilation.
+# NVCC_APPEND_FLAGS: Pass specific flags to the NVIDIA compiler. "--threads 8" is a performance optimization.
+# MAX_JOBS=4: General parallel jobs limit.
+# TORCH_CUDA_ARCH_LIST: Optimize for specific GPU architectures (10.0 for H100/A100, 12.0 for future cards) - removes unnecessary PTX/code for other architectures.
+RUN export EXT_PARALLEL=4 \
+    NVCC_APPEND_FLAGS="--threads 8" \
+    MAX_JOBS=4 \
+    TORCH_CUDA_ARCH_LIST="10.0;12.0" && \
+    pip install . --no-build-isolation
+
+#
+# STAGE 2: The Runtime (The Final, Minimal Image) 🚀
+# We switch to the 'runtime' image. It's much smaller (no build tools) but
+# contains the necessary CUDA/cuDNN libraries to *run* the compiled code.
+# The ABI compatibility is key here!
+#
+FROM nvidia/cuda:12.9.0-cudnn-runtime-ubuntu22.04
+
+# 1. Install Minimal System Dependencies for Runtime
+# We need a few standard runtime libs (e.g., for OpenCV, GL) and utilities like `git` (in case the user wants to install more custom nodes later).
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+    tar \
+    iproute2 \
+    libsm6 \
+    libxext6 \
+    libxrender-dev \
+    libglx-mesa0 \
+    pciutils \
+    iputils-ping \
+    curl \
+    ffmpeg \
+    vim \
+    git \
+    libgl1 \
+    libglib2.0-0 && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# 2. Copy the Compiled Conda Environment
+# This is the magic of multi-stage: grab the *entire* `/opt/conda` directory from the `builder`.
+# This brings over the clean, fully-compiled `cp312t28` environment.
+COPY --from=builder /opt/conda /opt/conda
+
+# 3. Set Environment Variables
+# Add the Conda environment's binary path to the system PATH.
+ENV PATH="/opt/conda/envs/cp312t28/bin:/opt/conda/bin:$PATH"
+
+# CRITICAL: Fix the Loader Path for Conda Libraries
+# This tells the OS dynamic loader where to find the C++ libraries (like libstdc++)
+# that were installed by Conda (specifically `libstdcxx-ng` in step 6 of the builder).
+# Without this, the application might fail to start due to missing or incompatible ABI libraries.
+ENV LD_LIBRARY_PATH="/opt/conda/envs/cp312t28/lib:$LD_LIBRARY_PATH"
+
+# The final image is now ready to run ComfyUI with high-performance, custom-compiled kernels!
